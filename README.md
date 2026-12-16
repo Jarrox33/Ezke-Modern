@@ -3,7 +3,7 @@
 </p>
 
 # Ezke Modern
-
+Ezke is an Anti-Root Bypasser for Rooted Meta Quests's.
 
 # Tutorial
 
