@@ -1,4 +1,11 @@
-# Ezke Modern Tutorial
+<p align="left">
+  <img src="extension_icon.png" width="160" alt="Ezke Modern icon">
+</p>
+
+# Ezke Modern
+
+
+# Tutorial
 
 A step-by-step guide to install and test Ezke Modern on a rooted Meta Quest headset.
 
