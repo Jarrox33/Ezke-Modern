@@ -1,0 +1,250 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# qp - QuestPatch launcher for Termux (Frida over a localhost token server).
+#
+#   qp <package>             spawn the app fresh with the patch loaded
+#   qp attach <package|pid>  attach to an app that is already running
+#   qp list                  list VR apps / third-party packages
+#   qp status                show frida, helper and script state
+#   qp stop                  stop the background frida-server helper
+#
+# The helper is a copy of Termux's frida-server with a neutral name, bound to
+# 127.0.0.1 on a random port and protected with a token.
+set -u
+
+SELF="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+DIR="$(cd "$(dirname "$SELF")" 2>/dev/null && pwd)"
+SCRIPT="$DIR/questpatch.js"
+STATE="$HOME/.questpatch"
+BIN="$STATE/.qd"
+PORT_FILE="$STATE/port"
+PID_FILE="$STATE/pid"
+TOKEN_FILE="$STATE/token"
+ID_FILE="$STATE/id"
+
+FRIDA="$(command -v frida 2>/dev/null || true)"
+SRV_SRC="$(command -v frida-server 2>/dev/null || true)"
+SU="$(command -v su 2>/dev/null || true)"
+
+PORT=""
+USE_TOKEN=""
+
+say() { printf 'qp: %s\n' "$*"; }
+die() { printf 'qp: %s\n' "$*" >&2; exit 1; }
+
+# 0 = port open, 1 = refused/closed, 2 = /dev/tcp not usable in this bash
+probe_port() {
+    local err
+    err="$( (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>&1 )" && return 0
+    case "$err" in
+        *"Connection refused"*|*"No route"*|*"Cannot assign"*) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+has_token_support() {
+    "$1" --help 2>&1 | grep -q -- '--token'
+}
+
+prepare_bin() {
+    [ -n "$FRIDA" ] || die "frida not found. Run setup.sh (installs root-repo + frida)."
+    [ -n "$SRV_SRC" ] || die "frida-server not found. Run setup.sh (installs root-repo + frida)."
+    mkdir -p "$STATE" || die "cannot create $STATE"
+    chmod 700 "$STATE" 2>/dev/null || true
+    if [ ! -x "$BIN" ] || [ "$SRV_SRC" -nt "$BIN" ]; then
+        cp "$SRV_SRC" "$BIN.new" || die "cannot copy frida-server to $BIN.new"
+        chmod 700 "$BIN.new" || true
+        mv -f "$BIN.new" "$BIN" || die "cannot install $BIN"
+    fi
+}
+
+ensure_token() {
+    if [ ! -s "$TOKEN_FILE" ]; then
+        (umask 077; printf '%04x%04x%04x%04x\n' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" > "$TOKEN_FILE") 2>/dev/null || true
+    fi
+}
+
+# Fingerprint of the helper: frida version + helper binary size + token.
+# A running helper is reused only when its fingerprint still matches.
+helper_id() {
+    local ver size tok
+    ver="$("$FRIDA" --version 2>/dev/null || true)"
+    size="$(wc -c < "$BIN" 2>/dev/null | tr -d ' ' || true)"
+    tok="$(cat "$TOKEN_FILE" 2>/dev/null || true)"
+    printf '%s %s %s' "$ver" "$size" "$tok"
+}
+
+# Kill the helper: first by recorded PID, then by process scan for helpers
+# started without a PID file. Safe to call when nothing is running.
+kill_helper() {
+    local port pid
+    port="$(cat "$PORT_FILE" 2>/dev/null || true)"
+    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    [ -n "$SU" ] || return 1
+    case "$pid" in *[!0-9]*) pid="" ;; esac
+    if [ -n "$pid" ]; then
+        # Kill only if the PID still belongs to our helper (guards against PID reuse).
+        "$SU" -c "if [ -r /proc/$pid/cmdline ]; then c=\$(tr '\\0' ' ' < /proc/$pid/cmdline 2>/dev/null); case \"\$c\" in '$BIN '*|*' '$BIN' '*) kill '$pid' 2>/dev/null;; esac; fi; true" >/dev/null 2>&1 || true
+        sleep 0.2 2>/dev/null || true
+        if [ -z "$port" ] || ! probe_port "$port"; then return 0; fi
+    fi
+    "$SU" -c "for p in \$(pidof .qd 2>/dev/null); do kill \$p 2>/dev/null; done; true" >/dev/null 2>&1 || true
+    # Match the helper path only at the start of argv or as a full argument, so
+    # this shell (whose command line contains the pattern) never kills itself.
+    "$SU" -c "for d in /proc/[0-9]*; do p=\${d#/proc/}; [ \"\$p\" = \"\$\$\" ] && continue; c=\$(tr '\\0' ' ' < \"\$d/cmdline\" 2>/dev/null); case \"\$c\" in '$BIN '*|*' '$BIN' '*) kill \"\$p\" 2>/dev/null;; esac; done; true" >/dev/null 2>&1 || true
+    return 0
+}
+
+start_server() {
+    prepare_bin
+    [ -n "$SU" ] || die "su not found: root access is required to run the helper"
+    ensure_token
+    local cur_id old
+    cur_id="$(helper_id)"
+    old="$(cat "$PORT_FILE" 2>/dev/null || true)"
+    if [ -n "$old" ] && probe_port "$old" && [ "$(cat "$ID_FILE" 2>/dev/null || true)" = "$cur_id" ]; then
+        PORT="$old"
+    else
+        kill_helper
+        rm -f "$PORT_FILE" "$PID_FILE" "$ID_FILE"
+        PORT=$(( (RANDOM % 20000) + 30000 ))
+        printf '%s\n' "$PORT" > "$PORT_FILE" || die "cannot write $PORT_FILE"
+        local srv_token=""
+        if [ -s "$TOKEN_FILE" ] && has_token_support "$SRV_SRC"; then
+            srv_token="--token=$(cat "$TOKEN_FILE")"
+        fi
+        say "starting helper on 127.0.0.1:$PORT (root prompt may appear)"
+        if ! "$SU" -c "'$BIN' -l 127.0.0.1:$PORT $srv_token </dev/null >/dev/null 2>&1 & p=\$!; echo \$p > '$PID_FILE'; chmod 644 '$PID_FILE'"; then
+            rm -f "$PORT_FILE" "$PID_FILE" "$ID_FILE"
+            die "su failed: root access is required"
+        fi
+        local i=0 r=0
+        while [ "$i" -lt 40 ]; do
+            probe_port "$PORT"; r=$?
+            if [ "$r" -eq 0 ]; then break; fi
+            if [ "$r" -eq 2 ]; then sleep 2; break; fi
+            sleep 0.15 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        probe_port "$PORT"; r=$?
+        if [ "$r" -eq 1 ]; then
+            kill_helper >/dev/null 2>&1 || true
+            rm -f "$PORT_FILE" "$PID_FILE" "$ID_FILE"
+            die "helper did not start (root denied, or port $PORT is busy)"
+        fi
+        printf '%s\n' "$cur_id" > "$ID_FILE" 2>/dev/null || true
+    fi
+    USE_TOKEN=""
+    if [ -s "$TOKEN_FILE" ] && has_token_support "$SRV_SRC" && has_token_support "$FRIDA"; then
+        USE_TOKEN="$(cat "$TOKEN_FILE")"
+    fi
+}
+
+stop_server() {
+    local port r
+    port="$(cat "$PORT_FILE" 2>/dev/null || true)"
+    probe_port "${port:-1}"; r=$?
+    if [ -z "$port" ] && [ ! -s "$PID_FILE" ]; then
+        say "helper is not running"
+        rm -f "$PORT_FILE" "$PID_FILE" "$ID_FILE"
+        return 0
+    fi
+    if [ "$r" -ne 0 ] && [ ! -s "$PID_FILE" ]; then
+        say "helper is not running"
+        rm -f "$PORT_FILE" "$PID_FILE" "$ID_FILE"
+        return 0
+    fi
+    [ -n "$SU" ] || die "su not found: root access is required to stop the helper"
+    kill_helper || true
+    rm -f "$PORT_FILE" "$PID_FILE" "$ID_FILE"
+    say "helper stopped"
+}
+
+cmd_status() {
+    local port
+    port="$(cat "$PORT_FILE" 2>/dev/null || true)"
+    if [ -n "$FRIDA" ]; then say "frida: $("$FRIDA" --version 2>/dev/null)"; else say "frida: missing"; fi
+    if [ -n "$SRV_SRC" ]; then say "frida-server: $("$SRV_SRC" --version 2>/dev/null)"; else say "frida-server: missing"; fi
+    if [ -n "$port" ] && probe_port "$port"; then
+        say "helper: running on 127.0.0.1:$port"
+    else
+        say "helper: stopped"
+    fi
+    if [ -f "$SCRIPT" ]; then say "script: $SCRIPT"; else say "script: MISSING ($SCRIPT)"; fi
+}
+
+sysbin() {
+    if [ -x "/system/bin/$1" ]; then printf '/system/bin/%s' "$1"; else command -v "$1" 2>/dev/null || true; fi
+}
+
+cmd_list() {
+    local out="" cmd_bin pm_bin
+    cmd_bin="$(sysbin cmd)"
+    pm_bin="$(sysbin pm)"
+    if [ -n "$cmd_bin" ]; then
+        # --brief prints "pkg/activity" lines; other Android versions print
+        # "packageName=..." lines. Accept both.
+        out="$("$cmd_bin" package query-activities --brief -a android.intent.action.MAIN -c com.oculus.intent.category.VR 2>/dev/null |
+            sed -n -e 's/.*packageName=\([^ }]*\).*/\1/p' \
+                   -e 's/^[[:space:]]*\([A-Za-z0-9_.][A-Za-z0-9_.]*\)\/.*/\1/p' | sort -u)"
+    fi
+    if [ -z "$out" ] && [ -n "$pm_bin" ]; then
+        out="$("$pm_bin" list packages -3 2>/dev/null | sed -n 's/^package://p' | grep -v '^com\.termux$' | sort -u)"
+    fi
+    [ -n "$out" ] || die "cannot list packages; pass the package name directly: qp <package>"
+    printf '%s\n' "$out"
+}
+
+usage() {
+    cat <<'EOF'
+QuestPatch (qp) - hide root from Quest apps with Frida on Termux
+
+  qp <package>              start the app fresh and inject the patch
+  qp attach <package|pid>   attach to an app that is already running
+  qp list                   list VR apps (or third-party packages)
+  qp status                 show frida, helper and script state
+  qp stop                   stop the background frida-server helper
+  qp help                   show this help
+
+Examples:
+  qp com.beatgames.beatsaber
+  qp attach com.beatgames.beatsaber
+
+Keep the qp window open while you play. Ctrl+C detaches; the app keeps running.
+EOF
+}
+
+case "${1:-help}" in
+    help|-h|--help) usage; exit 0 ;;
+    status) cmd_status; exit 0 ;;
+    stop) stop_server; exit 0 ;;
+    list) cmd_list; exit 0 ;;
+    attach|a)
+        [ $# -ge 2 ] || die "usage: qp attach <package|pid>"
+        target="$2"
+        mode="attach"
+        ;;
+    -*) die "unknown option: $1 (run: qp help)" ;;
+    *)
+        target="$1"
+        mode="spawn"
+        ;;
+esac
+
+[ -f "$SCRIPT" ] || die "missing $SCRIPT (re-run setup.sh)"
+FRIDA="$(command -v frida 2>/dev/null || true)"
+[ -n "$FRIDA" ] || die "frida not found (run setup.sh)"
+start_server
+
+set -- -H "127.0.0.1:$PORT"
+if [ -n "$USE_TOKEN" ]; then set -- "$@" --token "$USE_TOKEN"; fi
+if [ "$mode" = "spawn" ]; then
+    say "spawning $target with QuestPatch"
+    set -- "$@" -f "$target" -l "$SCRIPT"
+else
+    case "$target" in
+        *[!0-9]*|"") set -- "$@" -n "$target" -l "$SCRIPT" ;;
+        *) set -- "$@" -p "$target" -l "$SCRIPT" ;;
+    esac
+    say "attaching QuestPatch to $target"
+fi
+exec "$FRIDA" "$@"
