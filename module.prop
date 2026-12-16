@@ -1,0 +1,6 @@
+id=questhide
+name=QuestHide
+version=1.0.0
+versionCode=10000
+author=StripesGPT
+description=Hides root from Meta Quest games with Magisk DenyList and a clean per-app mount namespace. Ships the qh controller (status, doctor, autohide, hide, unhide). No Frida injection, so games do not crash on startup.

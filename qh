@@ -1,0 +1,689 @@
+#!/system/bin/sh
+# QuestHide controller for Meta Quest (Horizon OS).
+#
+# Installed by the questhide Magisk module. Runs as root from a root shell or
+# through the Termux wrapper. State lives in /data/adb/questhide, separate from
+# the module dir, so module updates keep the target list.
+#
+# How hiding works: listed apps get a mount namespace where Magisk's mounts and
+# its su applet do not exist (Magisk DenyList). Nothing is injected into the
+# game process, so there is no Frida agent to detect and nothing extra to crash.
+#
+# Test seams (used by the mock harness, harmless on device):
+#   QH_STATE, QH_MODULES_DIR, QH_DATA_ADB, QH_MAGISK, QH_TEST_PATH, QH_TESTING=1
+
+set -u
+
+QH_VERSION=1.0.0
+DATA_ADB=${QH_DATA_ADB:-/data/adb}
+STATE=${QH_STATE:-$DATA_ADB/questhide}
+MODULES_DIR=${QH_MODULES_DIR:-$DATA_ADB/modules}
+MAGISK=${QH_MAGISK:-magisk}
+TARGETS=$STATE/targets
+PROCS=$STATE/procs
+OWNED=$STATE/owned
+SEEDED=$STATE/.seeded
+DENY_CACHE=$STATE/.denylist
+
+PATH=/system/bin:/system/xbin:/vendor/bin:/sbin:/product/bin:/debug_ramdisk:${PATH:-}
+export PATH
+if [ -n "${QH_TEST_PATH:-}" ]; then PATH=$QH_TEST_PATH:$PATH; fi
+
+# Root-manager / root-tool package names that detectors look for. Hiding the
+# manager is a Magisk-app setting (repackaging), so QuestHide only reports it.
+MANAGER_RE='magisk|superuser|supersu|kingroot|kernelsu|ksunext|apatch|sukisu|kitsune'
+TOOL_PKGS='com.termux com.lumi.singularity com.singularity.magisk'
+
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '[ ok ] %s\n' "$*"; }
+warn() { printf '[warn] %s\n' "$*"; }
+die()  { printf '[fail] %s\n' "$*" >&2; exit 1; }
+
+need_root() {
+    if [ "${QH_TESTING:-0}" != 1 ] && [ "$(id -u 2>/dev/null || echo 1)" != 0 ]; then
+        die "run as root: su -c qh <command> ... (or use the Termux wrapper)"
+    fi
+}
+
+ensure_state() {
+    [ -d "$STATE" ] || mkdir -p "$STATE" || die "cannot create $STATE"
+    chmod 0700 "$STATE" 2>/dev/null || true
+    [ -f "$TARGETS" ] || : > "$TARGETS"
+    [ -f "$PROCS" ] || : > "$PROCS"
+    [ -f "$OWNED" ] || : > "$OWNED"
+}
+
+valid_pkg() {
+    case "$1" in ''|*[!A-Za-z0-9_.]*) return 1 ;; esac
+    case "$1" in *.*) return 0 ;; *) return 1 ;; esac
+}
+
+valid_proc() {
+    case "$1" in ''|*[!A-Za-z0-9_.:]*) return 1 ;; esac
+    return 0
+}
+
+count_lines() {
+    [ -f "$1" ] || { echo 0; return 0; }
+    sed -e 's/#.*//' -e 's/[[:space:]]//g' "$1" | grep -c -v '^$' || true
+}
+
+in_file() {
+    [ -f "$1" ] && grep -Fxq "$2" "$1" 2>/dev/null
+}
+
+file_add() {
+    in_file "$1" "$2" || printf '%s\n' "$2" >> "$1"
+}
+
+refresh_pkgs() {
+    pm list packages 2>/dev/null | sed 's/^package://' | sort -u > "$STATE/.pkgs" || : > "$STATE/.pkgs"
+}
+
+pkg_installed() {
+    grep -Fxq "$1" "$STATE/.pkgs" 2>/dev/null
+}
+
+deny_refresh() {
+    "$MAGISK" --denylist ls 2>/dev/null | grep '|' > "$DENY_CACHE" || : > "$DENY_CACHE"
+}
+
+deny_enforced() {
+    "$MAGISK" --denylist status >/dev/null 2>&1
+}
+
+deny_rm_entry() {
+    "$MAGISK" --denylist rm "$1" "$2" >/dev/null 2>&1 || true
+}
+
+# Adds pkg|proc if it is not already listed, records it in $OWNED so uninstall
+# can clean up only what QuestHide added. Sets LAST_ADDED=yes|no. Caller must
+# have run deny_refresh in the current shell (the cache is updated in place).
+deny_add_owned() {
+    pkg=$1
+    proc=$2
+    LAST_ADDED=no
+    if grep -Fxq "$pkg|$proc" "$DENY_CACHE" 2>/dev/null; then
+        return 0
+    fi
+    if "$MAGISK" --denylist add "$pkg" "$proc" >/dev/null 2>&1; then
+        printf '%s|%s\n' "$pkg" "$proc" >> "$DENY_CACHE"
+        file_add "$OWNED" "$pkg|$proc"
+        LAST_ADDED=yes
+        return 0
+    fi
+    warn "could not add $pkg|$proc to DenyList"
+    return 1
+}
+
+# Removes only DenyList entries that QuestHide owns for pkg.
+deny_remove_pkg() {
+    pkg=$1
+    [ -f "$OWNED" ] || return 0
+    tmp=$STATE/.owned.tmp
+    : > "$tmp"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        case "$line" in
+            "$pkg|"*)
+                deny_rm_entry "$pkg" "${line#*|}"
+                ;;
+            *)
+                printf '%s\n' "$line" >> "$tmp"
+                ;;
+        esac
+    done < "$OWNED"
+    mv -f "$tmp" "$OWNED" 2>/dev/null || cp "$tmp" "$OWNED"
+}
+
+builtin_zygisk_on() {
+    out=$("$MAGISK" --sqlite "SELECT value FROM settings WHERE key='zygisk'" 2>/dev/null | tr -d '[:space:]')
+    case "$out" in *1*) return 0 ;; esac
+    return 1
+}
+
+magisk_version_code() {
+    c=$("$MAGISK" -V 2>/dev/null | head -n 1 | tr -d '[:space:]')
+    case "$c" in ''|*[!0-9]*) c=0 ;; esac
+    printf '%s\n' "$c"
+}
+
+is_quest() {
+    case "$(getprop ro.product.brand 2>/dev/null) $(getprop ro.product.manufacturer 2>/dev/null)" in
+        *[Oo]culus*|*[Mm]eta*) return 0 ;;
+    esac
+    pm list packages 2>/dev/null | grep -Fxq 'package:com.oculus.vrshell'
+}
+
+# NeoZygisk's ptrace monitor or its live status file is the only proof that the
+# module is injecting. An installed-but-dead module must not turn off Magisk's
+# DenyList enforcement, or every target ends up with no hiding at all.
+neozygisk_active() {
+    pidof zygisk-ptrace64 >/dev/null 2>&1 && return 0
+    ps -A 2>/dev/null | grep -i '[z]ygisk-ptrace64' >/dev/null 2>&1 && return 0
+    for f in "$DATA_ADB/neozygisk/module.prop" /data/system/neozygisk/module.prop; do
+        if [ -f "$f" ] && grep -qi 'injected' "$f" 2>/dev/null; then return 0; fi
+    done
+    return 1
+}
+
+module_lines() {
+    for d in "$MODULES_DIR"/*; do
+        [ -d "$d" ] || continue
+        if [ -e "$d/disable" ] || [ -e "$d/remove" ]; then continue; fi
+        id=$(sed -n 's/^id=//p' "$d/module.prop" 2>/dev/null | head -n 1)
+        name=$(sed -n 's/^name=//p' "$d/module.prop" 2>/dev/null | head -n 1)
+        [ -n "$id" ] || id=${d##*/}
+        printf '%s|%s\n' "$id" "$name"
+    done
+}
+
+# Sets:
+#   MAGISK_CODE      version code from magisk -V
+#   IS_QUEST         1 when this looks like a Horizon OS headset
+#   LAYER_ZYGISK     builtin | neozygisk | zygisknext | rezygisk | none
+#   PROVIDER_OK      1 when that layer is actually injecting app processes
+#   ZYGISK_DEGRADED  1 when Quest + Magisk < 31.0 + built-in Zygisk enabled
+#   HIDE_MODS        display names of installed hiding modules
+#   HAS_HIDING       1 when a hiding module is installed
+#   ENFORCE_OFF      1 when Magisk DenyList enforcement must stay off
+detect_layers() {
+    MAGISK_CODE=$(magisk_version_code)
+    IS_QUEST=0
+    is_quest && IS_QUEST=1
+    HIDE_MODS=""
+    HAS_HIDING=0
+    ENFORCE_OFF=0
+    PROVIDER_OK=0
+    ZYGISK_DEGRADED=0
+    _external=none
+    _mods=$STATE/.mods
+    : > "$_mods"
+    module_lines > "$_mods" 2>/dev/null || true
+    while IFS='|' read -r id name; do
+        [ -n "${id:-}" ] || continue
+        low=$(printf '%s %s' "$id" "$name" | tr 'A-Z' 'a-z')
+        case "$low" in
+            *shamiko*)
+                HIDE_MODS="${HIDE_MODS:+$HIDE_MODS, }Shamiko"
+                HAS_HIDING=1
+                ;;
+            *zygisk*assistant*)
+                HIDE_MODS="${HIDE_MODS:+$HIDE_MODS, }Zygisk Assistant"
+                HAS_HIDING=1
+                ;;
+            *nohello*)
+                HIDE_MODS="${HIDE_MODS:+$HIDE_MODS, }NoHello"
+                HAS_HIDING=1
+                ;;
+        esac
+        case "$low" in
+            *neozygisk*)                 _external=neozygisk ;;
+            *rezygisk*)                  _external=rezygisk ;;
+            *"zygisk next"*|*zygisksu*)  _external=zygisknext ;;
+        esac
+    done < "$_mods"
+    # NeoZygisk and Zygisk Next share the zygisksu module id; NeoZygisk also
+    # leaves a work directory. A directory alone is not proof of injection.
+    if [ "$_external" = none ] && { [ -d "$DATA_ADB/neozygisk" ] || [ -d /data/system/neozygisk ]; }; then
+        _external=neozygisk
+    fi
+    case "$_external" in
+        neozygisk)
+            LAYER_ZYGISK=neozygisk
+            if neozygisk_active; then PROVIDER_OK=1; fi
+            ;;
+        zygisknext)
+            LAYER_ZYGISK=zygisknext
+            PROVIDER_OK=1
+            ;;
+        rezygisk)
+            LAYER_ZYGISK=rezygisk
+            PROVIDER_OK=1
+            ;;
+        *)
+            if builtin_zygisk_on; then
+                LAYER_ZYGISK=builtin
+                if [ "$IS_QUEST" = 1 ] && [ "$MAGISK_CODE" -lt 31000 ] 2>/dev/null; then
+                    ZYGISK_DEGRADED=1
+                else
+                    PROVIDER_OK=1
+                fi
+            else
+                LAYER_ZYGISK=none
+            fi
+            ;;
+    esac
+    # Only a layer that is really injecting may own the DenyList. If a hiding
+    # module is installed but Zygisk is dead, Magisk's own enforcement stays on
+    # so targets still get the mount cleanup.
+    case "$LAYER_ZYGISK" in
+        neozygisk|zygisknext)
+            [ "$PROVIDER_OK" = 1 ] && ENFORCE_OFF=1
+            ;;
+    esac
+    if [ "$HAS_HIDING" = 1 ] && [ "$PROVIDER_OK" = 1 ]; then
+        ENFORCE_OFF=1
+    fi
+}
+
+apply_policy() {
+    detect_layers
+    if [ "$ENFORCE_OFF" = 1 ]; then
+        if deny_enforced; then
+            "$MAGISK" --denylist disable >/dev/null 2>&1 \
+                && say "DenyList enforcement: off (the Zygisk hiding layer reads the list itself)"
+        fi
+    else
+        if ! deny_enforced; then
+            if "$MAGISK" --denylist enable >/dev/null 2>&1; then
+                say "DenyList enforcement: on"
+            else
+                warn "could not enable DenyList enforcement (needs Magisk 28+ and mount namespace support)"
+            fi
+        fi
+        if [ "$HAS_HIDING" = 1 ] && [ "$PROVIDER_OK" != 1 ]; then
+            warn "hiding module installed but Zygisk is not injecting; DenyList enforcement stays on"
+        fi
+    fi
+}
+
+frida_running() {
+    pidof frida-server >/dev/null 2>&1 && return 0
+    ps -A 2>/dev/null | grep -i '[f]rida-server' >/dev/null 2>&1 && return 0
+    ps -A 2>/dev/null | grep -i '[r]e\.frida' >/dev/null 2>&1 && return 0
+    return 1
+}
+
+seed_state() {
+    [ -e "$SEEDED" ] && return 0
+    refresh_pkgs
+    [ -s "$STATE/.pkgs" ] || return 0   # package service not ready yet; boot retries
+    if pkg_installed com.oculus.appsafety; then
+        file_add "$TARGETS" com.oculus.appsafety
+    fi
+    : > "$SEEDED"
+}
+
+# Adds one package to the target list and the DenyList. Caller must have run
+# refresh_pkgs and deny_refresh.
+hide_one() {
+    pkg=$1
+    if ! valid_pkg "$pkg"; then warn "bad package name: $pkg"; return 1; fi
+    if ! pkg_installed "$pkg"; then warn "not installed: $pkg"; return 1; fi
+    if ! deny_add_owned "$pkg" "$pkg"; then return 1; fi
+    file_add "$TARGETS" "$pkg"
+    if [ "$LAST_ADDED" = yes ]; then
+        am force-stop "$pkg" >/dev/null 2>&1 || true
+        ok "hidden: $pkg (stopped so it restarts in a clean namespace)"
+    else
+        ok "hidden: $pkg (already in DenyList)"
+    fi
+    while read -r p proc _; do
+        [ "${p:-}" = "$pkg" ] || continue
+        [ -n "${proc:-}" ] || continue
+        deny_add_owned "$pkg" "$proc" || true
+    done < "$PROCS"
+    return 0
+}
+
+apply_sync() {
+    ensure_state
+    refresh_pkgs
+    deny_refresh
+    if [ ! -s "$STATE/.pkgs" ]; then
+        warn "package manager not ready; target sync postponed"
+        apply_policy
+        return 0
+    fi
+    rc=0
+    clean=$STATE/.targets.clean
+    sed -e 's/#.*//' -e 's/[[:space:]]//g' "$TARGETS" | grep -v '^$' | sort -u > "$clean" || : > "$clean"
+    while IFS= read -r pkg; do
+        [ -n "$pkg" ] || continue
+        if ! valid_pkg "$pkg"; then warn "skipping bad package name: $pkg"; rc=1; continue; fi
+        if ! pkg_installed "$pkg"; then warn "not installed, skipped: $pkg"; continue; fi
+        deny_add_owned "$pkg" "$pkg" || rc=1
+    done < "$clean"
+    if [ -f "$PROCS" ]; then
+        cleanp=$STATE/.procs.clean
+        sed -e 's/#.*//' "$PROCS" | grep -v '^[[:space:]]*$' > "$cleanp" || : > "$cleanp"
+        while read -r pkg proc _; do
+            [ -n "${pkg:-}" ] || continue
+            [ -n "${proc:-}" ] || continue
+            if ! grep -Fxq "$pkg" "$clean" 2>/dev/null; then
+                warn "process for non-target skipped: $pkg $proc"
+                continue
+            fi
+            if ! valid_proc "$proc"; then warn "skipping bad process name: $proc"; rc=1; continue; fi
+            deny_add_owned "$pkg" "$proc" || rc=1
+        done < "$cleanp"
+    fi
+    apply_policy
+    return $rc
+}
+
+discover_vr() {
+    raw=$(cmd package query-activities --brief -a android.intent.action.MAIN -c com.oculus.intent.category.VR 2>/dev/null)
+    [ -n "$raw" ] || return 0
+    # Accept both full ActivityInfo output (packageName=...) and --brief (pkg/.Act).
+    printf '%s\n' "$raw" | sed -n \
+        -e 's/.*packageName=\([A-Za-z0-9_.]*\).*/\1/p' \
+        -e 's/^[[:space:]]*\([A-Za-z0-9_.]*\)\/.*/\1/p' | sort -u
+}
+
+cmd_hide() {
+    [ $# -gt 0 ] || die "usage: qh hide <package> [package...]"
+    ensure_state
+    refresh_pkgs
+    deny_refresh
+    rc=0
+    for pkg in "$@"; do hide_one "$pkg" || rc=1; done
+    apply_policy
+    return $rc
+}
+
+cmd_unhide() {
+    [ $# -gt 0 ] || die "usage: qh unhide <package> [package...]"
+    ensure_state
+    rc=0
+    for pkg in "$@"; do
+        if ! valid_pkg "$pkg"; then warn "bad package name: $pkg"; rc=1; continue; fi
+        deny_remove_pkg "$pkg"
+        grep -Fxv "$pkg" "$TARGETS" > "$STATE/.t" 2>/dev/null || true
+        mv -f "$STATE/.t" "$TARGETS" 2>/dev/null || true
+        tmp=$STATE/.p
+        : > "$tmp"
+        while read -r p pr _; do
+            [ -n "${p:-}" ] || continue
+            [ "$p" = "$pkg" ] && continue
+            printf '%s %s\n' "$p" "$pr" >> "$tmp"
+        done < "$PROCS"
+        mv -f "$tmp" "$PROCS" 2>/dev/null || true
+        deny_refresh
+        left=0
+        while IFS='|' read -r p pr; do
+            [ "$p" = "$pkg" ] && left=1
+        done < "$DENY_CACHE"
+        if [ "$left" = 1 ]; then
+            say "unhidden: $pkg (DenyList entries not added by QuestHide were left alone)"
+        else
+            say "unhidden: $pkg"
+        fi
+    done
+    return $rc
+}
+
+cmd_addproc() {
+    [ $# -eq 2 ] || die "usage: qh addproc <package> <process-name>"
+    pkg=$1
+    proc=$2
+    ensure_state
+    valid_pkg "$pkg" || die "bad package name: $pkg"
+    valid_proc "$proc" || die "bad process name: $proc"
+    in_file "$TARGETS" "$pkg" || die "$pkg is not a target; run: qh hide $pkg"
+    if grep -Fxq "$pkg $proc" "$PROCS" 2>/dev/null; then
+        say "already recorded: $pkg $proc"
+        return 0
+    fi
+    printf '%s %s\n' "$pkg" "$proc" >> "$PROCS"
+    deny_refresh
+    deny_add_owned "$pkg" "$proc" || return 1
+    am force-stop "$pkg" >/dev/null 2>&1 || true
+    ok "extra process hidden: $proc"
+    apply_policy
+}
+
+cmd_autohide() {
+    mode=vr
+    dry=0
+    for a in "$@"; do
+        case "$a" in
+            --all) mode=all ;;
+            --dry-run) dry=1 ;;
+            *) die "usage: qh autohide [--all] [--dry-run]" ;;
+        esac
+    done
+    ensure_state
+    list=$STATE/.auto
+    found=$STATE/.found
+    : > "$list"
+    if [ "$mode" = vr ]; then
+        discover_vr > "$list"
+        if [ ! -s "$list" ]; then
+            warn "VR category query returned nothing; scanning third-party packages instead"
+            mode=all
+        fi
+    fi
+    if [ "$mode" = all ]; then
+        pm list packages -3 2>/dev/null | sed 's/^package://' | sort -u > "$list"
+    fi
+    : > "$found"
+    while IFS= read -r pkg; do
+        [ -n "$pkg" ] || continue
+        case "$pkg" in *[!A-Za-z0-9_.]*) continue ;; esac
+        skip=0
+        for t in $TOOL_PKGS; do
+            [ "$pkg" = "$t" ] && skip=1
+        done
+        printf '%s' "$pkg" | grep -qiE "$MANAGER_RE" && skip=1
+        [ "$skip" = 1 ] && continue
+        # Keep user-installed APKs only; system apps are not games.
+        path=$(pm path "$pkg" 2>/dev/null | head -n 1)
+        case "$path" in package:/data/app/*) ;; *) continue ;; esac
+        printf '%s\n' "$pkg" >> "$found"
+    done < "$list"
+    n=$(grep -c . "$found" 2>/dev/null || true)
+    if [ "${n:-0}" = 0 ]; then
+        warn "no matching installed apps found"
+        return 0
+    fi
+    if [ "$dry" = 1 ]; then
+        say "$n app(s) would be hidden:"
+        sed 's/^/  /' "$found"
+        return 0
+    fi
+    refresh_pkgs
+    deny_refresh
+    rc=0
+    while IFS= read -r pkg; do hide_one "$pkg" || rc=1; done < "$found"
+    apply_policy
+    return $rc
+}
+
+cmd_list() {
+    ensure_state
+    deny_refresh
+    say "Targets:"
+    if [ "$(count_lines "$TARGETS")" = 0 ]; then
+        say "  (none)"
+    else
+        sed -e 's/#.*//' -e 's/[[:space:]]*$//' "$TARGETS" | grep -v '^[[:space:]]*$' | sed 's/^/  /'
+    fi
+    if [ "$(count_lines "$PROCS")" != 0 ]; then
+        say "Extra processes:"
+        sed -e 's/#.*//' -e 's/[[:space:]]*$//' "$PROCS" | grep -v '^[[:space:]]*$' | sed 's/^/  /'
+    fi
+    say "DenyList entries owned by QuestHide:"
+    if [ "$(count_lines "$OWNED")" = 0 ]; then
+        say "  (none)"
+    else
+        sed 's/^/  /' "$OWNED"
+    fi
+}
+
+manager_advice() {
+    if [ "$MAGISK_CODE" -ge 31100 ] 2>/dev/null; then
+        say "             Magisk 31.1+ removed 'Hide the Magisk app': allow su for your apps in the Superuser tab,"
+        say "             then uninstall the Magisk app (root keeps working), or hide the package with HMA-OSS."
+    else
+        say "             hide it: Magisk -> Settings -> Hide the Magisk app (HMA-OSS if your build lacks that option)"
+    fi
+}
+
+cmd_status() {
+    ensure_state
+    say "QuestHide $QH_VERSION"
+    detect_layers
+    if command -v "$MAGISK" >/dev/null 2>&1; then
+        v=$("$MAGISK" -v 2>/dev/null | head -n 1)
+        say "Root:        Magisk $v (code $MAGISK_CODE)"
+    else
+        say "Root:        magisk binary not found"
+    fi
+    case "$LAYER_ZYGISK" in
+        builtin)
+            if [ "$ZYGISK_DEGRADED" = 1 ]; then
+                z="built-in Zygisk enabled, NOT injecting (Horizon OS needs Magisk 31+ or the Singularity fix)"
+            else
+                z="built-in Zygisk (enabled in settings)"
+            fi
+            ;;
+        neozygisk)
+            if [ "$PROVIDER_OK" = 1 ]; then z="NeoZygisk (injecting)"; else z="NeoZygisk installed, NOT injecting"; fi
+            ;;
+        zygisknext) z="Zygisk Next (installed)" ;;
+        rezygisk)   z="ReZygisk (installed)" ;;
+        *)          z="none" ;;
+    esac
+    say "Zygisk:      $z"
+    say "Hiding mod:  ${HIDE_MODS:-none}"
+    if deny_enforced; then say "Enforce:     on"; else say "Enforce:     off"; fi
+    say "Targets:     $(count_lines "$TARGETS")   Owned DenyList entries: $(count_lines "$OWNED")"
+
+    if [ "$HAS_HIDING" = 1 ] && [ "$PROVIDER_OK" != 1 ]; then
+        warn "hiding module is installed but no working Zygisk layer is injecting; Enforce DenyList stays on"
+    fi
+    vis=$(pm list packages 2>/dev/null | sed 's/^package://' | grep -iE "$MANAGER_RE" | sort -u | tr '\n' ' ')
+    if [ -n "$vis" ]; then
+        warn "root-manager package visible to apps: $vis"
+        manager_advice
+    else
+        ok "no root-manager package matches in pm list"
+    fi
+    if frida_running; then
+        warn "frida-server is running; stop it before launching protected games"
+    else
+        ok "frida-server not running"
+    fi
+    ff=$(ls /data/local/tmp 2>/dev/null | grep -i frida | tr '\n' ' ')
+    if [ -n "$ff" ]; then warn "frida files in /data/local/tmp: $ff"; fi
+}
+
+cmd_doctor() {
+    cmd_status
+    say ""
+    say "Probes:"
+    # What an app on the DenyList sees under Magisk's own unmount. Shamiko /
+    # NeoZygisk can hide more, but a leak here is a leak for every target.
+    raw=$("$MAGISK" --denylist exec /system/bin/sh -c 'echo QH_PROBE; for c in su magisk resetprop; do p=$(command -v $c 2>/dev/null); [ -n "$p" ] && echo "$c=$p"; done; for p in /system/bin/su /system/xbin/su /sbin/su /vendor/bin/su /system/sbin/su /su/bin/su /debug_ramdisk/su /system/app/Superuser.apk; do [ -e "$p" ] && echo "$p"; done' 2>/dev/null)
+    case "$raw" in
+        QH_PROBE*)
+            leaks=$(printf '%s\n' "$raw" | grep -v '^QH_PROBE$')
+            if [ -n "$leaks" ]; then
+                warn "DenyList namespace still exposes:"
+                printf '%s\n' "$leaks" | sed 's/^/        /'
+            else
+                ok "DenyList namespace: no su/magisk binaries visible"
+            fi
+            ;;
+        *)
+            warn "DenyList namespace probe unavailable on this Magisk build"
+            ;;
+    esac
+
+    bad=""
+    for spec in ro.debuggable:0 ro.secure:1 ro.boot.flash.locked:1 ro.boot.verifiedbootstate:green; do
+        name=${spec%%:*}
+        want=${spec#*:}
+        got=$(getprop "$name" 2>/dev/null)
+        [ -n "$got" ] && [ "$got" != "$want" ] && bad="$bad $name=$got(want $want)"
+    done
+    tags=$(getprop ro.build.tags 2>/dev/null)
+    case "$tags" in *test-keys*|*dev-keys*) bad="$bad ro.build.tags=$tags(want release-keys)" ;; esac
+    if [ -n "$bad" ]; then
+        warn "non-stock props:$bad"
+        say  "             restore stock values (or undo the build-type spoofer) before blaming the hide"
+    else
+        ok "root-related props look stock"
+    fi
+
+    if [ "$ZYGISK_DEGRADED" = 1 ]; then
+        warn "Horizon OS + Magisk < 31.0: built-in Zygisk does not inject third-party apps"
+        say  "             (lazy partitioned zygote). Apply Singularity -> AIO Tweaks -> Utils -> Fix Magisk Zygisk,"
+        say  "             move to a build with Magisk 31+, or install NeoZygisk and turn built-in Zygisk off."
+    fi
+    if [ "$HAS_HIDING" = 1 ] && [ "$PROVIDER_OK" != 1 ]; then
+        warn "a hiding module is installed but no working Zygisk layer is injecting; Enforce DenyList stays on"
+    fi
+    if [ -z "$HIDE_MODS" ] && [ "$PROVIDER_OK" = 1 ]; then
+        say "tip:         apps that still detect root need Shamiko or Zygisk Assistant;"
+        say "             QuestHide switches Enforce DenyList off for them automatically."
+    elif [ "$LAYER_ZYGISK" = none ]; then
+        say "tip:         Zygisk is off. DenyList still hides Magisk's mounts; Zygisk hiding modules need it on."
+    fi
+    if [ "$(count_lines "$TARGETS")" = 0 ]; then
+        warn "target list is empty; run: qh autohide"
+    fi
+}
+
+# Removes every owned DenyList entry; sets REMOVED to the number processed.
+remove_owned_entries() {
+    REMOVED=0
+    [ -f "$OWNED" ] || return 0
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        deny_rm_entry "${line%%|*}" "${line#*|}"
+        REMOVED=$((REMOVED + 1))
+    done < "$OWNED"
+}
+
+cmd_reset() {
+    ensure_state
+    remove_owned_entries
+    : > "$OWNED"
+    : > "$TARGETS"
+    : > "$PROCS"
+    say "Removed $REMOVED QuestHide DenyList entries and cleared the target list."
+}
+
+cmd_purge() {
+    if [ -d "$STATE" ]; then
+        remove_owned_entries
+        rm -rf "$STATE"
+    fi
+}
+
+usage() {
+    cat <<'EOF'
+QuestHide - root hiding for Meta Quest games
+Usage: qh <command> [args]
+  status                        show root, Zygisk, hiding module and DenyList state
+  doctor                        status plus live probes and warnings
+  hide <pkg>...                 hide root for installed app(s); stops them
+  unhide <pkg>...               remove app(s) from the hide list
+  addproc <pkg> <process>       also hide an extra process (for example pkg:service)
+  autohide [--all] [--dry-run]  hide every VR app (--all: every user app)
+  list                          show targets and owned DenyList entries
+  sync                          re-apply the target list and enforcement policy
+  reset                         remove QuestHide DenyList entries and clear targets
+EOF
+}
+
+case "${1:-}" in
+    status)   need_root; cmd_status ;;
+    doctor)   need_root; cmd_doctor ;;
+    hide)     shift; need_root; cmd_hide "$@" ;;
+    unhide)   shift; need_root; cmd_unhide "$@" ;;
+    addproc)  shift; need_root; cmd_addproc "$@" ;;
+    autohide) shift; need_root; cmd_autohide "$@" ;;
+    list)     need_root; cmd_list ;;
+    sync)     need_root; ensure_state; apply_sync; say "sync done" ;;
+    reset)    need_root; cmd_reset ;;
+    init)     need_root; ensure_state; seed_state; apply_sync; say "QuestHide ready. Reboot once so /system/bin/qh is mounted and system services start in a clean namespace." ;;
+    boot)     need_root; ensure_state; seed_state; apply_sync >/dev/null 2>&1 || true ;;
+    purge)    need_root; cmd_purge ;;
+    -h|--help|help) usage ;;
+    '')       usage; exit 1 ;;
+    *)        say "unknown command: $1"; usage; exit 1 ;;
+esac
